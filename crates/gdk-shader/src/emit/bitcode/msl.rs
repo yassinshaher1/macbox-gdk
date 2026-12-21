@@ -197,13 +197,14 @@ pub(crate) fn emit_compute_msl(m: &Module, map: &MslRootMap) -> Result<String, &
     if m.blocks.is_empty() {
         return Err("empty_module");
     }
-    let mut e = Emitter::new(m, map)?;
+    let mut e = Emitter::new(m, map, msl_nobounds())?;
     e.emit()
 }
 
 struct Emitter<'a> {
     m: &'a Module,
     map: &'a MslRootMap,
+    nobounds: bool,
     /// Reachable blocks in RPO order.
     rpo: Vec<usize>,
     /// Map from original block index to compact RPO label (0..rpo.len()).
@@ -231,7 +232,7 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(m: &'a Module, map: &'a MslRootMap) -> Result<Self, &'static str> {
+    fn new(m: &'a Module, map: &'a MslRootMap, nobounds: bool) -> Result<Self, &'static str> {
         // Compute reachable blocks in RPO from block 0.
         let mut visited = vec![false; m.blocks.len()];
         let mut post = Vec::new();
@@ -272,6 +273,7 @@ impl<'a> Emitter<'a> {
         let mut e = Self {
             m,
             map,
+            nobounds,
             rpo: post,
             block_id,
             inst_block,
@@ -1643,11 +1645,11 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                 let eidx = self.val_expr(*idx)?;
                 let _ = writeln!(self.out, "{ind}MslHeapEntry _be{t} = view_heap[{eidx}];");
                 let _ = writeln!(self.out, "{ind}ulong _bp{t} = _be{t}.gpu;");
-                if msl_nobounds() && !need_size {
+                if self.nobounds && !need_size {
                     (format!("_bp{t}"), "0xffffffffu".into(), true)
                 } else {
                     let _ = writeln!(self.out, "{ind}uint _bs{t} = uint(_be{t}.metadata & 0xffffffffull);");
-                    (format!("_bp{t}"), format!("_bs{t}"), msl_nobounds())
+                    (format!("_bp{t}"), format!("_bs{t}"), self.nobounds)
                 }
             }
         };
@@ -1821,7 +1823,7 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
             // --- Legacy f16 <-> f32 & dot4 ---
             130 => {
                 let ev = self.val_expr(args[1])?;
-                let expr = if msl_nobounds() {
+                let expr = if self.nobounds {
                     format!("uint(as_type<ushort>(half({ev})))")
                 } else {
                     format!("msl_f32_to_f16({ev})")
@@ -2110,29 +2112,30 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         format!("({ptr} != 0ull && _bo{t} <= {sz} && ({sz} - _bo{t}) >= {bytes}u)")
                     }
                 };
-                match mask {
-                    0x1 => {
+                // Each in-bounds dword of a raw view must survive a partial read.
+                match (mask, is_root || h.kind() != 11) {
+                    (0x1, _) => {
                         let c = check(4);
                         let _ = writeln!(
                             self.out,
                             "{lhs} = {c} ? {v4_ty}(*reinterpret_cast<const device {s_ty}*>({ptr} + ulong(_bo{t})), {z}, {z}, {z}) : {v4_ty}({z});"
                         );
                     }
-                    0x3 => {
+                    (0x3, true) => {
                         let c = check(8);
                         let _ = writeln!(
                             self.out,
                             "{lhs} = {c} ? {v4_ty}({s_ty}2(*reinterpret_cast<const device {p2}*>({ptr} + ulong(_bo{t}))), {z}, {z}) : {v4_ty}({z});"
                         );
                     }
-                    0x7 => {
+                    (0x7, true) => {
                         let c = check(12);
                         let _ = writeln!(
                             self.out,
                             "{lhs} = {c} ? {v4_ty}({s_ty}3(*reinterpret_cast<const device {p3}*>({ptr} + ulong(_bo{t}))), {z}) : {v4_ty}({z});"
                         );
                     }
-                    0xf => {
+                    (0xf, true) => {
                         let c = check(16);
                         let _ = writeln!(
                             self.out,
@@ -2211,23 +2214,24 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                         format!("({ptr} != 0ull && _bo{t} <= {sz} && ({sz} - _bo{t}) >= {bytes}u)")
                     }
                 };
-                match mask {
-                    0x1 => {
+                // A partial raw write still writes each dword inside the view.
+                match (mask, is_root || h.kind() != 11) {
+                    (0x1, _) => {
                         let v0 = self.val_expr(args[4])?;
                         let c = check(4);
                         let _ = writeln!(self.out, "{ind}if {c} {{ *reinterpret_cast<device {s_ty}*>({ptr} + ulong(_bo{t})) = {v0}; }}");
                     }
-                    0x3 => {
+                    (0x3, true) => {
                         let (v0, v1) = (self.val_expr(args[4])?, self.val_expr(args[5])?);
                         let c = check(8);
                         let _ = writeln!(self.out, "{ind}if {c} {{ *reinterpret_cast<device {p2}*>({ptr} + ulong(_bo{t})) = {p2}({v0}, {v1}); }}");
                     }
-                    0x7 => {
+                    (0x7, true) => {
                         let (v0, v1, v2) = (self.val_expr(args[4])?, self.val_expr(args[5])?, self.val_expr(args[6])?);
                         let c = check(12);
                         let _ = writeln!(self.out, "{ind}if {c} {{ *reinterpret_cast<device {p3}*>({ptr} + ulong(_bo{t})) = {p3}({v0}, {v1}, {v2}); }}");
                     }
-                    0xf => {
+                    (0xf, true) => {
                         let (v0, v1, v2, v3) = (
                             self.val_expr(args[4])?,
                             self.val_expr(args[5])?,
@@ -3000,6 +3004,50 @@ impl CfgInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_raw_buffer_access_checks_each_dword() {
+        let mut m = Module::default();
+        let (void, int, flag, byte) = (m.void(), m.int(32), m.int(1), m.int(8));
+        let handle = m.named_struct("dx.types.Handle", vec![]);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![int; 2]);
+        let result = m.named_struct("dx.types.ResRet.i32", vec![int; 5]);
+        let sig = m.func_ty(void, vec![]);
+        m.function("main", sig, None, true);
+        let sig = m.func_ty(handle, vec![int, int, flag, flag]);
+        let heap = m.function("dx.op.createHandleFromHeap", sig, None, false);
+        let sig = m.func_ty(handle, vec![int, handle, props]);
+        let annotate = m.function("dx.op.annotateHandle", sig, None, false);
+        let sig = m.func_ty(result, vec![int, handle, int, int, byte, int]);
+        let load = m.function("dx.op.rawBufferLoad.i32", sig, None, false);
+        let sig = m.func_ty(void, vec![int, handle, int, int, int, int, int, int, byte, int]);
+        let store = m.function("dx.op.rawBufferStore.i32", sig, None, false);
+        let block = m.new_block();
+        let (zero, one, four, undef) = (m.i32(0), m.i32(1), m.i32(4), m.undef(int));
+        let (no, mask) = (m.bool(false), m.i8(15));
+        let (op_heap, op_annotate, op_load, op_store) = (m.i32(218), m.i32(216), m.i32(139), m.i32(140));
+        let raw_uav = m.i32(0x100b);
+        let props = m.aggregate(props, &[raw_uav, zero]);
+        let src = m.call(block, heap, vec![op_heap, zero, no, no]);
+        let src = m.call(block, annotate, vec![op_annotate, src, props]);
+        let dst = m.call(block, heap, vec![op_heap, one, no, no]);
+        let dst = m.call(block, annotate, vec![op_annotate, dst, props]);
+        let value = m.call(block, load, vec![op_load, src, four, undef, mask, four]);
+        let [x, y, z, w] = [0, 1, 2, 3].map(|lane| m.extract(block, value, lane));
+        m.call(block, store, vec![op_store, dst, zero, undef, x, y, z, w, mask, four]);
+        m.call(block, store, vec![op_store, src, four, undef, one, one, one, one, mask, four]);
+        m.terminate(block, Term::Ret);
+
+        let map = MslRootMap { threads: [1, 1, 1], ..Default::default() };
+        let bounded = Emitter::new(&m, &map, false).unwrap().emit().unwrap();
+        for offset in [0, 4, 8, 12] {
+            let check = format!("+ {offset}ull + 4ull) <= ulong(");
+            assert_eq!(bounded.matches(&check).count(), 3, "{bounded}");
+        }
+        let unbounded = Emitter::new(&m, &map, true).unwrap().emit().unwrap();
+        assert!(unbounded.contains("const device packed_uint4*"), "{unbounded}");
+        assert!(unbounded.contains("device packed_uint4*"), "{unbounded}");
+    }
 
     /// The dispatch after a multi-exit inner loop: each arm's lines, in order.
     fn exit_arms(msl: &str) -> Vec<Vec<String>> {
